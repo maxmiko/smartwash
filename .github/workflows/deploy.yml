@@ -1,0 +1,67 @@
+# Deploy smartwash.lv to the cPanel host (SFTP-only account, no shell).
+# Runs only on push to main (and manually). Uploads files with lftp and
+# never deletes anything on the server (keeps .well-known and other server-only files).
+# Needs one repo secret: SFTP_KEY (private key authorized in cPanel -> SSH Access).
+name: Deploy to production
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install lftp
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lftp
+
+      - name: Prepare files
+        run: |
+          rsync -a --exclude=.git --exclude=.github --exclude=.gitignore \
+            --exclude=.claude --exclude=docs --exclude=.playwright-mcp \
+            --exclude=.DS_Store --exclude='*.md' ./ "$RUNNER_TEMP/site/"
+          find "$RUNNER_TEMP/site" -type f -exec chmod 644 {} +
+          find "$RUNNER_TEMP/site" -type d -exec chmod 755 {} +
+
+      - name: Set up SSH
+        env:
+          SFTP_KEY: ${{ secrets.SFTP_KEY }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SFTP_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          # Public host keys of smartwash.lv:22 (not secret)
+          cat > ~/.ssh/known_hosts <<'KEYS'
+          smartwash.lv ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGwtF5Ug7x54spyByMIubfAe6Ub0h7HfheRPc9CyCA33
+          smartwash.lv ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCridYPDZr3lDi4jK62dJ6Wc8koYX7ozv3LL/+qA9ADoGN0XMWbz1ziVo2cFAMipbbVqSTNJ0Ffhi4Z/rXr+Ffa6tUIZfjDdcfC/qt/7pdD19SpL5StWZk4XbOjXcvKRn/Lvb7ltC25Sw2DI+m4WPAh7rrk6olq5Ac4VrSwt9s0JqpJjDWwLBYHzEIKLGdWZKIHR1Niq+TxM6IWf+TtrGKOqFHoxcFZr5uyE80tqkxitFCGu18xsUllBcItWsewVMaJzQSbMnEB5W65zRJcpEfXvXuZgAXFn6WORyBQDCuwi0Ls2ZQkGvr7zreNGE8fAeAYmBZllKp2ZZk+DnLlZ71P8+abxDmB/hTUqw+RyWfygAs/GBer+FBbV0ENqnesoZJNYUFzIaWpO3CRxZ52aIlFS32eljKhG6UiMuWhno11YUXyUvgA96blTXRk0s43pHOO5dBKTtysX0bK88KDzEzkv9SniGPMchwdqtWaJBIiJbuyB9Okl8Zqj8/81HXgH9E=
+          smartwash.lv ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBAMkLIqSu55aYrLDdHtTjRmQTGWPKEYVLrBpXD3uJZDR0slucH3bOlUxd7h7vmNyScUVSZv7T1bnY/t+WuMLslo=
+          KEYS
+          sed -i 's/^ *//' ~/.ssh/known_hosts
+
+      # One attempt only: the host firewall (CSF) may ban IPs that retry a lot.
+      - name: Upload (no delete)
+        run: |
+          lftp -u 'bsysteml,' sftp://smartwash.lv -e "
+            set net:max-retries 1; set net:timeout 30; set xfer:use-temp-file yes;
+            set sftp:connect-program 'ssh -a -x -i $HOME/.ssh/deploy_key -o StrictHostKeyChecking=yes -p 22';
+            mirror -R --verbose=1 --parallel=2 $RUNNER_TEMP/site/ public_html/smartwash.lv/;
+            bye"
+
+      - name: Check live site
+        run: |
+          for p in / /ru/ /en/; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "https://smartwash.lv$p?nc=$GITHUB_RUN_ID") || code=fail
+            echo "$p $code"
+          done
+
+      - name: Remove key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
